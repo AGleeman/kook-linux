@@ -2033,6 +2033,7 @@ function installGoliveCapture() {
       if (!Number.isFinite(numId) || numId <= 0) numId = 1
       const panelKey = String(pid) + '-' + String(numId)
       panelSourceMap.set(panelKey, id)
+      panelSourceMap.set(String(numId), id)
       rows.push({
         id,
         sourceId: String(numId),
@@ -2081,6 +2082,7 @@ function installGoliveCapture() {
         const winId = 'window:' + numId + ':0'
         const pid = Number(g.pid) || 0
         panelSourceMap.set(String(pid) + '-' + String(numId), winId)
+        panelSourceMap.set(String(numId), winId)
         return {
           id: winId,
           sourceId: String(numId),
@@ -2111,6 +2113,7 @@ function installGoliveCapture() {
       const pid = pidMatch ? Number(pidMatch[1]) : 0
       const winId = 'window:' + numId + ':0'
       panelSourceMap.set(String(pid) + '-' + String(numId), winId)
+      panelSourceMap.set(String(numId), winId)
       out.push({
         id: winId,
         sourceId: String(numId),

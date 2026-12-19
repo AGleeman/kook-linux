@@ -1200,18 +1200,22 @@ setTimeout(() => {
             if (!alive || !buf) return
             createImageBitmap(new Blob([buf], { type: 'image/jpeg' }))
               .then((bmp) => {
-                ctx.fillStyle = '#000'
-                ctx.fillRect(0, 0, W, H)
-                if (!crop) return ctx.drawImage(bmp, 0, 0, W, H)
-                // crop 是整屏画面坐标系里的归一化区域：换算到实际帧尺寸，保持比例居中显示
-                const sx = Math.max(0, Math.min(bmp.width - 1, (crop.x / W) * bmp.width))
-                const sy = Math.max(0, Math.min(bmp.height - 1, (crop.y / H) * bmp.height))
-                const sw = Math.max(1, Math.min(bmp.width - sx, (crop.w / W) * bmp.width))
-                const sh = Math.max(1, Math.min(bmp.height - sy, (crop.h / H) * bmp.height))
-                const scale = Math.min(W / sw, H / sh)
-                const dw = sw * scale
-                const dh = sh * scale
-                ctx.drawImage(bmp, sx, sy, sw, sh, (W - dw) / 2, (H - dh) / 2, dw, dh)
+                try {
+                  ctx.fillStyle = '#000'
+                  ctx.fillRect(0, 0, W, H)
+                  if (!crop) return ctx.drawImage(bmp, 0, 0, W, H)
+                  // crop 是整屏画面坐标系里的归一化区域：换算到实际帧尺寸，保持比例居中显示
+                  const sx = Math.max(0, Math.min(bmp.width - 1, (crop.x / W) * bmp.width))
+                  const sy = Math.max(0, Math.min(bmp.height - 1, (crop.y / H) * bmp.height))
+                  const sw = Math.max(1, Math.min(bmp.width - sx, (crop.w / W) * bmp.width))
+                  const sh = Math.max(1, Math.min(bmp.height - sy, (crop.h / H) * bmp.height))
+                  const scale = Math.min(W / sw, H / sh)
+                  const dw = sw * scale
+                  const dh = sh * scale
+                  ctx.drawImage(bmp, sx, sy, sw, sh, (W - dw) / 2, (H - dh) / 2, dw, dh)
+                } finally {
+                  try { bmp.close() } catch {}
+                }
               })
               .catch(() => {})
           }
