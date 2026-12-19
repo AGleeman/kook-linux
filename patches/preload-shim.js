@@ -116,7 +116,8 @@ let syncGuard = { known: null, last: '' }
 try {
   const { ipcRenderer } = require('electron')
   const constants = require(path.join(__dirname, 'src/browser_native/constants.js'))
-  syncGuard.known = new Set(Object.keys(constants.IPCEventName || {}))
+  const ipcEntries = constants.IPCEventName || {}
+  syncGuard.known = new Set([...Object.keys(ipcEntries), ...Object.values(ipcEntries)])
   const origSync = ipcRenderer.sendSync.bind(ipcRenderer)
   ipcRenderer.sendSync = function (channel, ...args) {
     syncGuard.last = channel

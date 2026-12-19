@@ -707,6 +707,15 @@ function rewritePlatformText(text) {
   return out
 }
 
+// 远端 voice_runtime 的 WebRtcBackend.getAccompanimentApps 只映射了 5 个官方音乐播放器到 white，
+// 并将 other 写死为空数组。这里把非白名单的 PipeWire 音频应用透传进 other（「选择更多音源」）。
+function rewriteAccompanimentApps(text) {
+  const A = '(v=d[String(null!=(f=null!=(h=s.playername)?h:s.name)?f:"")])&&r.push({pid:s.pid,name:v.name,key:v.key,path:s.path})}catch(e){o=!0,l=e}finally{try{i||null==a.return||a.return()}finally{if(o)throw l}}return[2,{white:r,other:[]}];'
+  if (!text.includes(A)) return text
+  const B = '(v=d[String(null!=(f=null!=(h=s.playername)?h:s.name)?f:"")])&&r.push({pid:s.pid,name:v.name,key:v.key,path:s.path})}catch(e){o=!0,l=e}finally{try{i||null==a.return||a.return()}finally{if(o)throw l}}return[2,{white:r,other:Array.isArray(n)?n.filter(function(x){return x&&x.pid&&!d[String(x.playername||x.name||"")]}).map(function(x){return{pid:x.pid,name:x.name||x.playername||("PID "+x.pid),key:x.key||"",path:x.path||""}}):[]}];'
+  return text.replace(A, B)
+}
+
 const CDN_DUMP = process.env.KOOK_DUMP_CDN === '1'
 function dumpCdn(pathname, buf) {
   if (!CDN_DUMP) return
@@ -845,11 +854,16 @@ async function passThrough(req, ses) {
       if (/\.js$/i.test(u.pathname)) {
         try {
           const before = buf.toString('utf8')
-          const after = rewritePlatformText(before)
+          let after = rewritePlatformText(before)
           if (after !== before) {
             LOG('[i18n] 平台文案已改写', u.pathname.split('/').slice(-1)[0])
-            buf = Buffer.from(after, 'utf8')
           }
+          const accompPatched = rewriteAccompanimentApps(after)
+          if (accompPatched !== after) {
+            LOG('[accomp-patch] 已注入 Linux 伴奏音源列表扩展', u.pathname.split('/').slice(-1)[0])
+            after = accompPatched
+          }
+          if (after !== before) buf = Buffer.from(after, 'utf8')
         } catch {}
       }
       out.delete('content-encoding')
@@ -1265,16 +1279,20 @@ function hasCommand(cmd, args) {
     return false
   }
 }
-const CAPS = { python: false, pyDbus: false, gst: false, xprop: false, ffmpeg: false }
+const CAPS = { python: false, pyDbus: false, gst: false, xprop: false, ffmpeg: false, pwRecord: false, parec: false, audio: false }
 function detectCaps() {
   CAPS.python = hasCommand('python3', ['-c', 'pass'])
   CAPS.gst = hasCommand('gst-launch-1.0', ['--version'])
   CAPS.xprop = hasCommand('xprop', ['-version'])
   CAPS.ffmpeg = hasCommand('ffmpeg', ['-version'])
+  CAPS.pwRecord = hasCommand('pw-record', ['--version'])
+  CAPS.parec = hasCommand('parec', ['--version'])
+  CAPS.audio = CAPS.python && (CAPS.pwRecord || CAPS.parec)
   CAPS.pyDbus = CAPS.python && hasCommand('python3', ['-c', 'import dbus, gi'])
-  LOG('环境能力: python=' + CAPS.python + ' dbus=' + CAPS.pyDbus + ' gstreamer=' + CAPS.gst + ' xprop=' + CAPS.xprop + ' ffmpeg=' + CAPS.ffmpeg)
+  LOG('环境能力: python=' + CAPS.python + ' dbus=' + CAPS.pyDbus + ' gstreamer=' + CAPS.gst + ' xprop=' + CAPS.xprop + ' ffmpeg=' + CAPS.ffmpeg + ' pwRecord=' + CAPS.pwRecord + ' parec=' + CAPS.parec + ' audio=' + CAPS.audio)
   if (!CAPS.pyDbus) LOG('[portal] 缺少 python3-dbus / python3-gi，屏幕分享将退回系统选择框（能装就装：python3-dbus python3-gi）')
   if (!CAPS.gst) LOG('[frames] 缺少 gst-launch-1.0（gstreamer-tools / gstreamer1.0-plugins-*），分享画面将退回系统选择框')
+  if (!CAPS.audio) LOG('[audio] 缺少 pw-record / parec 或 python3，系统音频分享不可用')
   return CAPS
 }
 
@@ -1780,6 +1798,271 @@ function installTaskList() {
   loadKnownNames()
   setTimeout(loadKnownNames, 30000)
   LOG('活动库已挂到 Linux /proc 枚举；官方 TASKLIST 通道用官方 getWinProcess 实现')
+}
+
+// ── 伴奏采集（Voicehook）：通过 pw-audio.py 输出 48kHz/2ch Float32LE 到 MessagePort ──
+const accompCap = {
+  sessionId: 0,
+  proc: null,
+  port: null,
+  sender: null,
+  pid: 0,
+  volume: 1.0,
+  senderDestroyedListener: null,
+}
+
+function voicehookChannels() {
+  try {
+    const constants = require(path.join(SRC, 'browser_native/constants.js'))
+    return constants.IPCEventName || {}
+  } catch {
+    return {}
+  }
+}
+
+function sendVoicehookCallback(sender, payload) {
+  const ch = voicehookChannels().VOICEHOOK_CALLBACK || 'voicehook-hook-callback'
+  try {
+    if (sender && !sender.isDestroyed()) {
+      sender.send(ch, payload)
+      return true
+    }
+  } catch {}
+  return false
+}
+
+function stopAccompaniment(reason, opts) {
+  const notifyExit = !!(opts && opts.notifyExit)
+  const prevSender = accompCap.sender
+  const prevPid = accompCap.pid
+  const prevListener = accompCap.senderDestroyedListener
+  const oldPort = accompCap.port
+  const oldProc = accompCap.proc
+  const hadActive = !!(oldPort || oldProc)
+
+  // 先递增 sessionId，确保旧进程退出/stdout 回调不会污染或误关新会话
+  accompCap.sessionId += 1
+  accompCap.senderDestroyedListener = null
+  accompCap.port = null
+  accompCap.proc = null
+  accompCap.sender = null
+  accompCap.pid = 0
+
+  if (prevSender && prevListener) {
+    try {
+      if (!prevSender.isDestroyed()) prevSender.removeListener('destroyed', prevListener)
+    } catch {}
+  }
+  if (oldPort) {
+    try { oldPort.close() } catch {}
+  }
+  if (oldProc) {
+    try { oldProc.kill('SIGTERM') } catch {}
+    setTimeout(() => { try { oldProc.kill('SIGKILL') } catch {} }, 500)
+  }
+  if (notifyExit && prevSender) {
+    sendVoicehookCallback(prevSender, { state: 3, pid: prevPid })
+  }
+  if (hadActive) {
+    LOG('[accomp] 伴奏采集已停止' + (reason ? '（' + reason + '）' : ''))
+  }
+  return hadActive
+}
+
+function listAccompanimentApps() {
+  if (!CAPS.audio) return Promise.resolve([])
+  const script = path.join(SRC, 'media/pw-audio.py')
+  try {
+    if (!fs.existsSync(script)) return Promise.resolve([])
+  } catch {
+    return Promise.resolve([])
+  }
+  const { execFile } = require('child_process')
+  return new Promise((resolve) => {
+    execFile(
+      'python3',
+      [script, '--list-apps', '--exclude-pid', String(process.pid)],
+      { timeout: 3000, maxBuffer: 1024 * 1024 },
+      (err, stdout) => {
+        if (err) {
+          LOG('[accomp] 枚举伴奏源失败', err && err.message)
+          return resolve([])
+        }
+        try {
+          const parsed = JSON.parse(String(stdout || '[]'))
+          resolve(Array.isArray(parsed) ? parsed : [])
+        } catch (e) {
+          LOG('[accomp] 解析伴奏源列表失败', e && e.message)
+          resolve([])
+        }
+      }
+    )
+  })
+}
+
+function startAccompaniment(config, port, sender) {
+  if (!CAPS.audio) {
+    LOG('[accomp] 伴奏采集不可用（缺少 pw-record / parec）')
+    if (port) { try { port.close() } catch {} }
+    sendVoicehookCallback(sender, { state: 3, pid: 0 })
+    return false
+  }
+  if (!port) {
+    LOG('[accomp] 缺少 MessagePort，无法启动伴奏')
+    sendVoicehookCallback(sender, { state: 3, pid: 0 })
+    return false
+  }
+  const script = path.join(SRC, 'media/pw-audio.py')
+  try {
+    if (!fs.existsSync(script)) {
+      LOG('[accomp] 缺少采集脚本', script)
+      try { port.close() } catch {}
+      sendVoicehookCallback(sender, { state: 3, pid: 0 })
+      return false
+    }
+  } catch {
+    try { port.close() } catch {}
+    sendVoicehookCallback(sender, { state: 3, pid: 0 })
+    return false
+  }
+
+  stopAccompaniment('切换音源')
+  const sid = ++accompCap.sessionId
+  const musicSource = Number(config && config.music_source) || 0
+  const targetPid = musicSource === 1 ? (Number(config && config.music_app_pid) || 0) : 0
+  const args = [
+    script,
+    '--rate', '48000',
+    '--channels', '2',
+    '--exclude-pid', String(process.pid),
+    '--node-prefix', 'kook-accomp-audio',
+    '--media-name', 'KOOK Accompaniment Audio',
+  ]
+  if (targetPid > 0) args.push('--include-pid', String(targetPid))
+
+  const { spawn } = require('child_process')
+  let proc = null
+  try {
+    proc = spawn('python3', args, { stdio: ['ignore', 'pipe', 'pipe'] })
+  } catch (e) {
+    LOG('[accomp] 启动失败', e && e.message)
+    try { port.close() } catch {}
+    sendVoicehookCallback(sender, { state: 3, pid: targetPid })
+    return false
+  }
+
+  accompCap.proc = proc
+  accompCap.port = port
+  accompCap.sender = sender || null
+  accompCap.pid = targetPid
+
+  try { port.start() } catch {}
+  let workletLogged = false
+  try {
+    port.on('message', (e) => {
+      if (!workletLogged) {
+        workletLogged = true
+        LOG('[accomp] worklet:', String(e && e.data).slice(0, 160))
+      }
+    })
+  } catch {}
+
+  if (sender && typeof sender.once === 'function') {
+    const onDestroyed = () => {
+      if (accompCap.sessionId === sid) stopAccompaniment('渲染层销毁')
+    }
+    accompCap.senderDestroyedListener = onDestroyed
+    try { sender.once('destroyed', onDestroyed) } catch {}
+  }
+
+  LOG('[accomp] 伴奏采集启动 mode=' + (targetPid > 0 ? 'app(' + targetPid + ')' : 'all') + ' sid=' + sid)
+  sendVoicehookCallback(sender, { state: 1, pid: targetPid })
+
+  const sampleCount = 1920 // 20ms @ 48kHz * 2ch
+  const chunkBytes = sampleCount * 2 // S16LE = 3840 bytes
+  let buf = Buffer.alloc(0)
+  let sent = 0
+  let errBuf = ''
+
+  proc.stdout.on('data', (d) => {
+    if (accompCap.sessionId !== sid || accompCap.proc !== proc) return
+    buf = Buffer.concat([buf, d])
+    while (buf.length >= chunkBytes) {
+      if (accompCap.sessionId !== sid || !accompCap.port) return
+      const chunk = buf.subarray(0, chunkBytes)
+      buf = buf.subarray(chunkBytes)
+      // 必须分配独立的 Float32Array（buffer.byteLength === byteLength），
+      // WorkletMusic-0.0.4.js 直接用 new Float32Array(data.buffer) 读取
+      const f32 = new Float32Array(sampleCount)
+      const gain = accompCap.volume / 32768.0
+      for (let i = 0; i < sampleCount; i++) {
+        let v = chunk.readInt16LE(i * 2) * gain
+        if (v > 1) v = 1
+        else if (v < -1) v = -1
+        f32[i] = v
+      }
+      sent += 1
+      if (sent === 1) LOG('[accomp] 首帧 Float32 伴奏数据已发出，samples=' + sampleCount)
+      try {
+        accompCap.port.postMessage(f32)
+      } catch (e) {
+        LOG('[accomp] MessagePort 写入失败', e && e.message)
+        stopAccompaniment('端口已关闭', { notifyExit: true })
+        return
+      }
+    }
+    if (buf.length > 1024 * 1024) buf = Buffer.alloc(0)
+  })
+
+  proc.stderr.on('data', (d) => {
+    errBuf += String(d)
+    const lines = errBuf.split(/\r?\n/)
+    errBuf = lines.pop() || ''
+    for (const line of lines) {
+      if (line.trim()) LOG('[accomp]', line.trim().slice(0, 240))
+    }
+  })
+
+  proc.on('exit', (code, sig) => {
+    if (errBuf.trim()) LOG('[accomp]', errBuf.trim().slice(0, 240))
+    if (accompCap.sessionId === sid) {
+      LOG('[accomp] 伴奏采集退出 code=' + code + (sig ? ' sig=' + sig : '') + ' 共发帧 ' + sent)
+      stopAccompaniment('采集进程退出', { notifyExit: true })
+    }
+  })
+  return true
+}
+
+function installVoicehook() {
+  const ipcs = voicehookChannels()
+  const chList = ipcs.VOICEHOOK_GET_RUNING_MUSIC || 'voicehook-getmusiclist'
+  const chHook = ipcs.VOICEHOOK_HOOK_PORT || 'voicehook-hook-port'
+  const chUnhook = ipcs.VOICEHOOK_UNHOOK || 'voicehook-unhook'
+  const chVol = ipcs.VOICEHOOK_setVolume || 'voicehook-set-volume'
+
+  try { ipcMain.removeHandler(chList) } catch {}
+  ipcMain.handle(chList, () => listAccompanimentApps())
+
+  try { ipcMain.removeAllListeners(chHook) } catch {}
+  ipcMain.on(chHook, (event, config) => {
+    const port = event && event.ports && event.ports[0]
+    startAccompaniment(config, port, event && event.sender)
+  })
+
+  try { ipcMain.removeAllListeners(chUnhook) } catch {}
+  ipcMain.on(chUnhook, () => {
+    stopAccompaniment('用户停止')
+  })
+
+  try { ipcMain.removeAllListeners(chVol) } catch {}
+  ipcMain.on(chVol, (_event, vol) => {
+    const n = Number(vol)
+    if (Number.isFinite(n)) {
+      accompCap.volume = n > 1 ? Math.min(1, n / 100) : Math.max(0, n)
+    }
+  })
+
+  LOG('伴奏（Voicehook）通道已接管')
 }
 
 // ────────────── 3.6 屏幕分享：真实取源 + 录制管理 ──────────────
@@ -2396,7 +2679,10 @@ let hideNotified = false
 // 系统级 app.quit() 走到窗口 close 时都会被 preventDefault 拦下，进程永远退不掉
 // （表现出来就是「结束不了 KOOK 进程」）。before-quit 是所有退出路径的必经之地。
 try {
-  app.on('before-quit', () => { quitForReal = true })
+  app.on('before-quit', () => {
+    quitForReal = true
+    try { stopAccompaniment('应用退出') } catch {}
+  })
 } catch {}
 
 // 托盘点击、「显示 KOOK」菜单、二次启动都走这里：
@@ -2780,6 +3066,7 @@ app.whenReady().then(async () => {
   installWindowControls()
   detectCaps()
   installGoliveCapture()
+  try { installVoicehook() } catch (e) { LOG('伴奏通道挂载失败', e && e.message) }
   // 注意：启动时**不**申请屏幕授权。授权只在用户真正打开分享面板时才申请，
   // 记住之后（restore_token）静默复用，不会在开机/登录时弹系统对话框。
   try { installTaskList() } catch (e) { LOG('进程枚举挂载失败', e && e.message) }

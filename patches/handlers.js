@@ -1280,7 +1280,7 @@ function createRuntime({ app, LOG }) {
 
     // 语音采集钩子：Windows 专有 API，Linux 无对应物，返回"未启用"而不是空
     VOICEHOOK_setVolume: () => 0,
-    VOICEHOOK_GET_RUNING_MUSIC: () => ({ playing: false, title: '', app: '' }),
+    VOICEHOOK_GET_RUNING_MUSIC: () => [],
     VOICEHOOK_HOOK_PORT: () => 0,
     VOICEHOOK_CALLBACK: () => {},
     VOICEHOOK_UNHOOK: () => true,
