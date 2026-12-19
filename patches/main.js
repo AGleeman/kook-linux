@@ -31,6 +31,12 @@ function readGlobalStore() {
   }
 }
 function globalPref(key, def) {
+  try {
+    if (runtime && runtime.handlers && typeof runtime.handlers.STORE_GLOBAL_GET === 'function') {
+      const v = runtime.handlers.STORE_GLOBAL_GET(key, undefined)
+      return v === undefined ? def : v
+    }
+  } catch {}
   const v = readGlobalStore()[key]
   return v === undefined ? def : v
 }
@@ -2681,6 +2687,7 @@ let hideNotified = false
 try {
   app.on('before-quit', () => {
     quitForReal = true
+    try { if (runtime && typeof runtime.flush === 'function') runtime.flush() } catch {}
     try { stopAccompaniment('应用退出') } catch {}
   })
 } catch {}
@@ -2827,10 +2834,11 @@ function installDesktopIntegration() {
   try {
     mainWin.on('close', (e) => {
       if (quitForReal) return
-      // 默认不拦截：窗口无系统边框，用户点自己画的关闭按钮就是「关掉」，
-      // 藏到托盘里会让人以为关不掉（GNOME 默认还没有托盘宿主）。
-      // 想要托盘常驻的用户在设置里显式打开。
-      if (tray && globalPref('win_close_to_tray', false) === true) {
+      // tray 已由 trayHostAvailable() 探测 StatusNotifierWatcher 保护：
+      // 无托盘宿主（如默认 GNOME）时 tray 为 null，点关闭直接退出；
+      // 有托盘宿主（如 KDE Plasma）时默认值与官方设置 UI（isEnabledCloseToTray 默认 true）保持一致，
+      // 在设置里关闭该开关（写入 false）后立即生效并直接退出。
+      if (tray && globalPref('win_close_to_tray', true) !== false) {
         e.preventDefault()
         mainWin.hide()
         LOG('[desktop] 已最小化到托盘')
