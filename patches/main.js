@@ -722,6 +722,10 @@ function rewriteGoliveFallback(text) {
   if (out.includes(B)) {
     out = out.replace(B, 'return window.__kookGoliveNative?window.__kookGoliveNative.publish(this):Promise.reject(Error("[IGoliveBackend] publishNative unsupported"))')
   }
+  const C = 'throw Error("[IGoliveBackend] replaceNativeCapture unsupported")'
+  if (out.includes(C)) {
+    out = out.replace(C, 'return window.__kookGoliveNative?window.__kookGoliveNative.replace(this,e):Promise.reject(Error("[IGoliveBackend] replaceNativeCapture unsupported"))')
+  }
   return out
 }
 
@@ -1288,16 +1292,20 @@ function hasCommand(cmd, args) {
     return false
   }
 }
-const CAPS = { python: false, pyDbus: false, gst: false, xprop: false, ffmpeg: false }
+const CAPS = { python: false, pyDbus: false, gst: false, xprop: false, ffmpeg: false, pwRecord: false, parec: false, audio: false }
 function detectCaps() {
   CAPS.python = hasCommand('python3', ['-c', 'pass'])
   CAPS.gst = hasCommand('gst-launch-1.0', ['--version'])
   CAPS.xprop = hasCommand('xprop', ['-version'])
   CAPS.ffmpeg = hasCommand('ffmpeg', ['-version'])
+  CAPS.pwRecord = hasCommand('pw-record', ['--version'])
+  CAPS.parec = hasCommand('parec', ['--version'])
+  CAPS.audio = CAPS.python && (CAPS.pwRecord || CAPS.parec)
   CAPS.pyDbus = CAPS.python && hasCommand('python3', ['-c', 'import dbus, gi'])
-  LOG('环境能力: python=' + CAPS.python + ' dbus=' + CAPS.pyDbus + ' gstreamer=' + CAPS.gst + ' xprop=' + CAPS.xprop + ' ffmpeg=' + CAPS.ffmpeg)
+  LOG('环境能力: python=' + CAPS.python + ' dbus=' + CAPS.pyDbus + ' gstreamer=' + CAPS.gst + ' xprop=' + CAPS.xprop + ' ffmpeg=' + CAPS.ffmpeg + ' pwRecord=' + CAPS.pwRecord + ' parec=' + CAPS.parec + ' audio=' + CAPS.audio)
   if (!CAPS.pyDbus) LOG('[portal] 缺少 python3-dbus / python3-gi，屏幕分享将退回系统选择框（能装就装：python3-dbus python3-gi）')
   if (!CAPS.gst) LOG('[frames] 缺少 gst-launch-1.0（gstreamer-tools / gstreamer1.0-plugins-*），分享画面将退回系统选择框')
+  if (!CAPS.audio) LOG('[audio] 缺少 pw-record / parec 或 python3，系统音频分享不可用')
   return CAPS
 }
 
@@ -1658,12 +1666,105 @@ function liveMjpegResponse(pathname) {
   })
 }
 
+// ── 系统音频采集：通过 pw-audio.py 输出 48kHz/2ch S16LE PCM 到渲染层 ──
+const audioCap = {
+  proc: null,
+  rate: 48000,
+  channels: 2,
+}
+
+function stopAudioStream(reason) {
+  const old = audioCap.proc
+  if (!old) return false
+  audioCap.proc = null
+  try { old.kill('SIGTERM') } catch {}
+  setTimeout(() => { try { old.kill('SIGKILL') } catch {} }, 500)
+  LOG('[audio] 系统音频采集已停止' + (reason ? '（' + reason + '）' : ''))
+  return true
+}
+
+function startAudioStream(opts, sender) {
+  if (!CAPS.audio) {
+    LOG('[audio] 系统音频采集不可用（缺少 pw-record / parec）')
+    return { ok: false, reason: 'missing-deps' }
+  }
+  const script = path.join(SRC, 'media/pw-audio.py')
+  try {
+    if (!fs.existsSync(script)) {
+      LOG('[audio] 缺少采集脚本', script)
+      return { ok: false, reason: 'missing-script' }
+    }
+  } catch {
+    return { ok: false, reason: 'missing-script' }
+  }
+  const rate = Math.max(8000, Math.min(192000, Number(opts && opts.rate) || 48000))
+  const channels = Number(opts && opts.channels) === 1 ? 1 : 2
+  const chunkBytes = Math.round((rate * channels * 2) / 50) // 20ms 一帧（48kHz 双声道 s16 = 3840 字节）
+  stopAudioStream('重新启动')
+  const { spawn } = require('child_process')
+  let proc = null
+  try {
+    proc = spawn('python3', [
+      script,
+      '--rate', String(rate),
+      '--channels', String(channels),
+      '--exclude-pid', String(process.pid),
+    ], { stdio: ['ignore', 'pipe', 'pipe'] })
+  } catch (e) {
+    LOG('[audio] 启动失败', e && e.message)
+    return { ok: false, reason: e && e.message ? String(e.message) : 'spawn-failed' }
+  }
+  audioCap.proc = proc
+  audioCap.rate = rate
+  audioCap.channels = channels
+  LOG('[audio] 系统音频采集启动', rate + 'Hz', channels + 'ch', 'chunk=' + chunkBytes + 'B')
+
+  let buf = Buffer.alloc(0)
+  let sent = 0
+  let errBuf = ''
+  proc.stdout.on('data', (d) => {
+    if (audioCap.proc !== proc) return
+    buf = Buffer.concat([buf, d])
+    while (buf.length >= chunkBytes) {
+      const chunk = buf.subarray(0, chunkBytes)
+      buf = buf.subarray(chunkBytes)
+      sent += 1
+      if (sent === 1) LOG('[audio] 首帧 PCM 已出，长度', chunk.length)
+      try {
+        if (sender && !sender.isDestroyed()) sender.send('PORTAL_AUDIO_PCM', chunk)
+        else notifyRenderer('PORTAL_AUDIO_PCM', chunk)
+      } catch {}
+    }
+    if (buf.length > 1024 * 1024) buf = Buffer.alloc(0)
+  })
+  proc.stderr.on('data', (d) => {
+    errBuf += String(d)
+    const lines = errBuf.split(/\r?\n/)
+    errBuf = lines.pop() || ''
+    for (const line of lines) {
+      if (line.trim()) LOG('[audio]', line.trim().slice(0, 240))
+    }
+  })
+  proc.on('exit', (code, sig) => {
+    if (errBuf.trim()) LOG('[audio]', errBuf.trim().slice(0, 240))
+    if (audioCap.proc === proc) {
+      audioCap.proc = null
+      LOG('[audio] 系统音频采集退出 code=' + code + (sig ? ' sig=' + sig : '') + ' 共发帧 ' + sent)
+    }
+  })
+  return { ok: true, rate, channels }
+}
+
 // ── 分享流：面板点「下一步」后由渲染层拉起 ──
 function startFrameStream(opts) {
   let node = nodeForSource(pendingCaptureSourceId)
   const fps = Math.max(6, Math.min(15, Number(opts && opts.fps) || 10))
   const w = Number(opts && opts.width) || 1280
   const h = Number(opts && opts.height) || 720
+  const prevShare = live.shareNode
+  if (prevShare && /^kwin:/.test(String(prevShare)) && String(prevShare) !== String(node)) {
+    liveStop(prevShare)
+  }
   // KWin 原生窗口：直接把该窗口喂给分享流，不需要整屏裁剪（也不会把遮挡物带进去）
   if (/^kwin:/.test(String(node || ''))) {
     live.shareNode = node
@@ -1685,6 +1786,7 @@ function startFrameStream(opts) {
 }
 
 function stopFrameStream() {
+  stopAudioStream('分享结束')
   const node = live.shareNode
   if (!node) return
   live.shareNode = null
@@ -1901,8 +2003,8 @@ function installGoliveCapture() {
   const kwinScript = path.join(SRC, 'media/kwin-windows.py')
   const kwinFrameCache = {}
   // 网页面板会把窗口项 id 重新规范成 "<pid>-<sourceId>"（要求 sourceId 能 parseInt）。
-  // KWin 窗口的 uuid 不是数字，所以给每个窗口派生一个数字 sourceId，并把面板 id 映射回真实源 id。
-  const kwinPanelMap = new Map()
+  // KWin UUID 和旧的 "window:<id>:0" 都不是纯数字，所以统一派生数字 sourceId 并维护反向映射表。
+  const panelSourceMap = new Map()
   // KDE Plasma (KWin) Wayland：通过 KWin 自己的 D-Bus 接口枚举原生窗口（xprop 只能看到 XWayland）
   const listKwinWindows = async () => {
     if (!CAPS.pyDbus) return []
@@ -1915,7 +2017,6 @@ function installGoliveCapture() {
     try { arr = JSON.parse(out) } catch { return [] }
     if (!Array.isArray(arr)) return []
     const rows = []
-    kwinPanelMap.clear()
     for (const g of arr) {
       const caption = String(g.caption || '').trim()
       const uuid = String(g.uuid || '')
@@ -1931,7 +2032,7 @@ function installGoliveCapture() {
       let numId = parseInt(hex, 16)
       if (!Number.isFinite(numId) || numId <= 0) numId = 1
       const panelKey = String(pid) + '-' + String(numId)
-      kwinPanelMap.set(panelKey, id)
+      panelSourceMap.set(panelKey, id)
       rows.push({
         id,
         sourceId: String(numId),
@@ -1973,18 +2074,26 @@ function installGoliveCapture() {
   const listWindowsNative = () => {
     // xprop 不是每个发行版都装；缺了就用 python-xlib 兜底（win-geom.py 也带了标题）
     if (!CAPS.xprop) {
-      return listWindowGeomRaw().map((g) => ({
-        id: 'window:' + g.id + ':0',
-        sourceId: 'window:' + g.id + ':0',
-        source_id: 'window:' + g.id + ':0',
-        name: g.name || ('窗口 ' + g.id),
-        title: g.name || ('窗口 ' + g.id),
-        source_title: g.name || ('窗口 ' + g.id),
-        thumbnail: '',
-        window_id: String(g.id),
-        pid: 0,
-        type: 'window',
-      })).filter((w) => w.name && !/^KOOK/i.test(w.name))
+      return listWindowGeomRaw().map((g) => {
+        let numId = parseInt(String(g.id), 10)
+        if (!Number.isFinite(numId) || numId <= 0) numId = parseInt(String(g.id), 16)
+        if (!Number.isFinite(numId) || numId <= 0) numId = 1
+        const winId = 'window:' + numId + ':0'
+        const pid = Number(g.pid) || 0
+        panelSourceMap.set(String(pid) + '-' + String(numId), winId)
+        return {
+          id: winId,
+          sourceId: String(numId),
+          source_id: String(numId),
+          name: g.name || ('窗口 ' + g.id),
+          title: g.name || ('窗口 ' + g.id),
+          source_title: g.name || ('窗口 ' + g.id),
+          thumbnail: '',
+          window_id: String(numId),
+          pid,
+          type: 'window',
+        }
+      }).filter((w) => w.name && !/^KOOK/i.test(w.name))
     }
     const root = xprop(['-root', '_NET_CLIENT_LIST'])
     const ids = [...String(root).matchAll(/0x[0-9a-fA-F]+/g)].map((m) => m[0])
@@ -1998,16 +2107,20 @@ function installGoliveCapture() {
       const title = (nameMatch && nameMatch[1]) || (clsMatch && clsMatch[1]) || ''
       if (!title) continue
       if (/^(KOOK|kook)/.test(title)) continue
+      const numId = parseInt(id, 16)
+      const pid = pidMatch ? Number(pidMatch[1]) : 0
+      const winId = 'window:' + numId + ':0'
+      panelSourceMap.set(String(pid) + '-' + String(numId), winId)
       out.push({
-        id: 'window:' + parseInt(id, 16) + ':0',
-        sourceId: 'window:' + parseInt(id, 16) + ':0',
-        source_id: 'window:' + parseInt(id, 16) + ':0',
+        id: winId,
+        sourceId: String(numId),
+        source_id: String(numId),
         name: title,
         title,
         source_title: title,
         thumbnail: '',
-        window_id: String(parseInt(id, 16)),
-        pid: pidMatch ? Number(pidMatch[1]) : 0,
+        window_id: String(numId),
+        pid,
         type: 'window',
       })
     }
@@ -2017,6 +2130,7 @@ function installGoliveCapture() {
   const list = async (types) => {
     if (types.includes('screen') && types.length === 1) return listScreensNative()
     if (types.includes('window') && types.length === 1) {
+      panelSourceMap.clear()
       const kwin = await listKwinWindows()
       if (kwin.length) return kwin
       return listWindowsNative()
@@ -2136,7 +2250,16 @@ function installGoliveCapture() {
   // 用户在面板里选定的源 → 交给 getDisplayMedia 处理器
   handle('GOLIVE_SET_PENDING_SOURCE', (o) => {
     let id = (o && (o.id || o.sourceId)) || null
-    if (id && kwinPanelMap.has(String(id))) id = kwinPanelMap.get(String(id))
+    if (id && panelSourceMap.has(String(id))) {
+      id = panelSourceMap.get(String(id))
+    } else if (id) {
+      const m = /^(\d+)-$/.exec(String(id))
+      if (m) {
+        const pid = Number(m[1])
+        const hit = ((srcCache && srcCache.windows) || []).find((w) => Number(w.pid) === pid)
+        if (hit && hit.id) id = hit.id
+      }
+    }
     pendingCaptureSourceId = id
     pendingCaptureName = (o && (o.name || o.title)) || null
     LOG('[golive] 选定源', pendingCaptureSourceId, pendingCaptureName || '')
@@ -2198,6 +2321,8 @@ function installGoliveCapture() {
     return startFrameStream(o)
   })
   handle('PORTAL_CAPTURE_STOP', () => { stopFrameStream(); return true })
+  handle('PORTAL_AUDIO_START', (o, event) => startAudioStream(o, event && event.sender))
+  handle('PORTAL_AUDIO_STOP', () => { stopAudioStream('渲染层停止'); return true })
 
   try { ipcMain.removeAllListeners('KOOK_SHIM_LOG') } catch {}
   ipcMain.on('KOOK_SHIM_LOG', (_e, msg) => LOG('[shim-golive]', String(msg || '').slice(0, 600)))
@@ -2610,7 +2735,10 @@ let hideNotified = false
 // 系统级 app.quit() 走到窗口 close 时都会被 preventDefault 拦下，进程永远退不掉
 // （表现出来就是「结束不了 KOOK 进程」）。before-quit 是所有退出路径的必经之地。
 try {
-  app.on('before-quit', () => { quitForReal = true })
+  app.on('before-quit', () => {
+    quitForReal = true
+    try { stopAudioStream('应用退出') } catch {}
+  })
 } catch {}
 
 // 托盘点击、「显示 KOOK」菜单、二次启动都走这里：

@@ -16,7 +16,7 @@ if [ ! -w "$DEST" ] && [ "$(id -u)" -ne 0 ]; then
 fi
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
-for rel in main.js preload-shim.js src/media/kwin-windows.py; do
+for rel in main.js preload-shim.js src/media/kwin-windows.py src/media/pw-audio.py; do
   if [ -f "$DEST/$rel" ] && [ ! -f "$DEST/$rel.bak-$STAMP" ]; then
     cp -a "$DEST/$rel" "$DEST/$rel.bak-$STAMP"
   fi
@@ -25,6 +25,7 @@ done
 install -m 0644 "$ROOT/patches/main.js" "$DEST/main.js"
 install -m 0644 "$ROOT/patches/preload-shim.js" "$DEST/preload-shim.js"
 install -m 0755 "$ROOT/patches/src/media/kwin-windows.py" "$DEST/src/media/kwin-windows.py"
+install -m 0755 "$ROOT/patches/src/media/pw-audio.py" "$DEST/src/media/pw-audio.py"
 install -m 0755 "$ROOT/patches/src/media/portal-screencast.py" "$DEST/src/media/portal-screencast.py"
 install -m 0755 "$ROOT/patches/src/media/win-geom.py" "$DEST/src/media/win-geom.py"
 

@@ -24,6 +24,20 @@ const shimLog = (...a) => {
     const streams = new WeakMap()
     const activeBackends = new Set()
     let activeStream = null
+    const wantAudioFromParams = (p) => !!(p && (p.audio === true || p.enableAudio === true || p.shareAudio === true))
+    const setVolcAudioConfig = (backend, wantAudio) => {
+      try {
+        const cur = (backend && backend.webScreenShareConfig && typeof backend.webScreenShareConfig === 'object')
+          ? backend.webScreenShareConfig
+          : {}
+        const next = Object.assign({}, cur, { audio: !!wantAudio })
+        if (backend && typeof backend.setWebScreenShareConfig === 'function') {
+          backend.setWebScreenShareConfig(next)
+        } else if (backend) {
+          backend.webScreenShareConfig = next
+        }
+      } catch {}
+    }
     const hookBackend = (backend) => {
       if (!backend || backend.__kookStopHooked) return
       backend.__kookStopHooked = true
@@ -38,8 +52,10 @@ const shimLog = (...a) => {
               const stream = streams.get(backend)
               if (stream) {
                 streams.delete(backend)
+                try { if (stream.__kookStopCapture) stream.__kookStopCapture(true) } catch {}
                 try { stream.getTracks().forEach((t) => t.stop()) } catch {}
               }
+              try { ipc.invoke('PORTAL_AUDIO_STOP') } catch {}
               try { ipc.invoke('PORTAL_CAPTURE_STOP') } catch {}
               shimLog('capture stopped via backend.' + name)
             } catch {}
@@ -54,11 +70,13 @@ const shimLog = (...a) => {
       shimLog('PORTAL_CAPTURE_LOST')
       try {
         if (activeStream) {
-          activeStream.getTracks().forEach((t) => {
+          const s = activeStream
+          activeStream = null
+          try { if (s.__kookStopCapture) s.__kookStopCapture(true) } catch {}
+          s.getTracks().forEach((t) => {
             try { t.stop() } catch {}
             try { t.dispatchEvent(new Event('ended')) } catch {}
           })
-          activeStream = null
         }
       } catch {}
       const list = Array.from(activeBackends)
@@ -66,9 +84,13 @@ const shimLog = (...a) => {
       for (const b of list) {
         try { if (b.emitter && typeof b.emitter.disconnect === 'function') b.emitter.disconnect() } catch {}
       }
+      try { ipc.invoke('PORTAL_AUDIO_STOP') } catch {}
       try { ipc.invoke('PORTAL_CAPTURE_STOP') } catch {}
     })
-    window.__kookSetActiveStream = (stream) => { activeStream = stream || null }
+    window.__kookSetActiveStream = (stream, expectedPrev) => {
+      if (expectedPrev && activeStream !== expectedPrev) return
+      activeStream = stream || null
+    }
     window.__kookGoliveNative = {
       async start(backend, params) {
         hookBackend(backend)
@@ -77,15 +99,19 @@ const shimLog = (...a) => {
         if (id) {
           try { await ipc.invoke('GOLIVE_SET_PENDING_SOURCE', { id, name: p.name || p.sourceName || '' }) } catch {}
         }
+        const wantAudio = wantAudioFromParams(p)
         const isVolc = !!(backend && typeof backend.usesWebSelfCapture === 'function' && backend.usesWebSelfCapture())
-        shimLog('native.start source=' + id + ' volc=' + isVolc)
-        if (isVolc) return
+        shimLog('native.start source=' + id + ' audio=' + wantAudio + ' volc=' + isVolc)
+        if (isVolc) {
+          setVolcAudioConfig(backend, wantAudio)
+          return
+        }
         const w = Number(p.width) || 1280
         const h = Number(p.height) || 720
         const fps = Number(p.frameRate) || Number(p.frame_rate) || 10
         const stream = await navigator.mediaDevices.getDisplayMedia({
           video: { width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: fps } },
-          audio: false,
+          audio: wantAudio,
         })
         streams.set(backend, stream)
         return stream
@@ -102,6 +128,46 @@ const shimLog = (...a) => {
         if (backend && typeof backend.startWebScreenCaptureAndPublish === 'function') {
           return backend.startWebScreenCaptureAndPublish()
         }
+      },
+      async replace(backend, params) {
+        hookBackend(backend)
+        const p = params || {}
+        const id = p.sourceId || p.source_id || p.id || ''
+        if (id) {
+          try { await ipc.invoke('GOLIVE_SET_PENDING_SOURCE', { id, name: p.name || p.sourceName || '' }) } catch {}
+        }
+        const wantAudio = wantAudioFromParams(p)
+        const isVolc = !!(backend && typeof backend.usesWebSelfCapture === 'function' && backend.usesWebSelfCapture())
+        shimLog('native.replace source=' + id + ' audio=' + wantAudio + ' volc=' + isVolc)
+        if (isVolc) {
+          setVolcAudioConfig(backend, wantAudio)
+          if (backend && typeof backend.startWebScreenCaptureAndPublish === 'function') {
+            return backend.startWebScreenCaptureAndPublish()
+          }
+          return
+        }
+        const prev = streams.get(backend) || activeStream
+        if (prev && prev.__kookStopCapture) {
+          try { prev.__kookStopCapture(false) } catch {}
+        }
+        try { await ipc.invoke('PORTAL_AUDIO_STOP') } catch {}
+        const w = Number(p.width) || 1280
+        const h = Number(p.height) || 720
+        const fps = Number(p.frameRate) || Number(p.frame_rate) || 10
+        const newStream = await navigator.mediaDevices.getDisplayMedia({
+          video: { width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: fps } },
+          audio: wantAudio,
+        })
+        streams.set(backend, newStream)
+        if (backend && typeof backend.replaceStream === 'function') {
+          await backend.replaceStream(newStream)
+        } else if (backend && typeof backend.publish === 'function') {
+          await backend.publish(newStream)
+        }
+        if (prev && prev !== newStream) {
+          try { prev.getTracks().forEach((t) => { try { t.stop() } catch {} }) } catch {}
+        }
+        return newStream
       },
     }
     shimLog('golive native fallback hook ready')
@@ -1099,7 +1165,8 @@ setTimeout(() => {
         const FPS = 10
         const nativeGetDisplayMedia = md.getDisplayMedia && md.getDisplayMedia.bind(md)
         md.getDisplayMedia = async function (constraints) {
-          shimLog('getDisplayMedia called')
+          const wantAudio = !!(constraints && constraints.audio)
+          shimLog('getDisplayMedia called audio=' + wantAudio)
           try {
             const c = constraints || {}
             const v = c.video
@@ -1159,16 +1226,92 @@ setTimeout(() => {
             return nativeGetDisplayMedia(constraints)
           }
           const stream = canvas.captureStream(FPS)
+          let stopAudio = () => {}
+          if (wantAudio && typeof MediaStreamTrackGenerator === 'function' && typeof AudioData === 'function') {
+            try {
+              const audioRes = await ipc.invoke('PORTAL_AUDIO_START', { rate: 48000, channels: 2 }).catch(() => null)
+              if (audioRes && audioRes.ok) {
+                const audioGen = new MediaStreamTrackGenerator({ kind: 'audio' })
+                const writer = audioGen.writable.getWriter()
+                let audioAlive = true
+                let totalFrames = 0
+                const SR = Number(audioRes.rate) || 48000
+                const CH = Number(audioRes.channels) || 2
+                const onAudioPcm = (_ev, raw) => {
+                  if (!audioAlive || !raw) return
+                  try {
+                    const src = raw instanceof Uint8Array
+                      ? raw
+                      : new Uint8Array(raw.buffer || raw, raw.byteOffset || 0, raw.byteLength || raw.length || 0)
+                    const usable = src.byteLength - (src.byteLength % (CH * 2))
+                    if (usable <= 0) return
+                    const copy = new Uint8Array(usable)
+                    copy.set(src.subarray(0, usable))
+                    const pcm = new Int16Array(copy.buffer, 0, usable / 2)
+                    const numFrames = Math.floor(pcm.length / CH)
+                    if (numFrames <= 0) return
+                    if (writer.desiredSize !== null && writer.desiredSize <= 0) {
+                      totalFrames += numFrames
+                      return
+                    }
+                    const ad = new AudioData({
+                      format: 's16',
+                      sampleRate: SR,
+                      numberOfFrames: numFrames,
+                      numberOfChannels: CH,
+                      timestamp: Math.round((totalFrames * 1000000) / SR),
+                      data: pcm,
+                    })
+                    totalFrames += numFrames
+                    writer.write(ad).catch(() => {}).finally(() => {
+                      try { ad.close() } catch {}
+                    })
+                  } catch {}
+                }
+                ipc.on('PORTAL_AUDIO_PCM', onAudioPcm)
+                stream.addTrack(audioGen)
+                stopAudio = () => {
+                  if (!audioAlive) return
+                  audioAlive = false
+                  try { ipc.removeListener('PORTAL_AUDIO_PCM', onAudioPcm) } catch {}
+                  try { writer.close().catch(() => {}) } catch {}
+                  try { ipc.invoke('PORTAL_AUDIO_STOP').catch(() => {}) } catch {}
+                }
+                const origAudioStop = audioGen.stop.bind(audioGen)
+                audioGen.stop = function () {
+                  stopAudio()
+                  return origAudioStop()
+                }
+                audioGen.addEventListener('ended', stopAudio)
+                shimLog('getDisplayMedia audio attached rate=' + SR + ' ch=' + CH)
+              } else {
+                shimLog('getDisplayMedia audio start failed, video-only')
+              }
+            } catch (e) {
+              shimLog('getDisplayMedia audio init error: ' + (e && e.message))
+            }
+          }
           try { if (window.__kookSetActiveStream) window.__kookSetActiveStream(stream) } catch {}
-          const stop = () => {
+          const stop = (stopPortal = true) => {
             if (!alive) return
             alive = false
-            try { if (window.__kookSetActiveStream) window.__kookSetActiveStream(null) } catch {}
+            try { if (window.__kookSetActiveStream) window.__kookSetActiveStream(null, stream) } catch {}
             try { ipc.removeListener('PORTAL_FRAME', onFrame) } catch {}
-            ipc.invoke('PORTAL_CAPTURE_STOP').catch(() => {})
+            try { stopAudio() } catch {}
+            if (stopPortal) {
+              ipc.invoke('PORTAL_CAPTURE_STOP').catch(() => {})
+            }
             console.log('[shim] 分享流已停止')
           }
-          stream.getVideoTracks().forEach((t) => t.addEventListener('ended', stop))
+          stream.__kookStopCapture = (stopPortal) => stop(stopPortal !== false)
+          stream.getVideoTracks().forEach((t) => {
+            t.addEventListener('ended', () => stop(true))
+            const origStop = t.stop.bind(t)
+            t.stop = function () {
+              stop(true)
+              return origStop()
+            }
+          })
           return stream
         }
         console.log('[shim] getDisplayMedia 已接管（PipeWire 自采集）')
