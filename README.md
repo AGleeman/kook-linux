@@ -152,6 +152,7 @@ Windows 用 DXGI 抓屏，Linux 换成 **xdg-desktop-portal + PipeWire**：
 - 只在你点「分享屏幕」时申请一次系统授权，停止分享立即释放（杀 portal 会话、删 restore token）
 - 每次投屏重新申请，不静默复用旧授权
 - 一条 gst 流同时喂「面板内 MJPEG 实时预览」和「实际分享画面」，预览不会静止
+- KDE Plasma Wayland 下通过 KWin 的 D-Bus 接口枚举原生窗口并单独抓取选中窗口（不依赖 xprop 的 XWayland 列表，也不会把遮挡窗口录进去）
 - 能力缺失时降级并提示，不硬失败
 
 ### 屏幕覆盖

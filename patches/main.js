@@ -707,6 +707,24 @@ function rewritePlatformText(text) {
   return out
 }
 
+// 远端 webapp 新版的屏幕分享走「PC 原生后端」：
+// 面板选完源后得到 captureParams(sourceId)，随后由 native backend 调 startNativeCapture/publishNative。
+// Linux 移植层把原生媒体层摘掉、逼它走 Web SDK 后端后，这两个方法在 Web 后端上是空实现（抛 unsupported），
+// 表现就是点「开始分享」后无任何反应。这里把基类的两个占位方法改成落到 preload 的桥接实现，
+// 由桥接把 captureParams 转换成 getDisplayMedia 流并复用 Web 后端的 publish 推流。
+function rewriteGoliveFallback(text) {
+  let out = text
+  const A = 'throw Error("[IGoliveBackend] startNativeCapture unsupported")'
+  if (out.includes(A)) {
+    out = out.replace(A, 'return window.__kookGoliveNative?window.__kookGoliveNative.start(this,e):Promise.reject(Error("[IGoliveBackend] startNativeCapture unsupported"))')
+  }
+  const B = 'throw Error("[IGoliveBackend] publishNative unsupported")'
+  if (out.includes(B)) {
+    out = out.replace(B, 'return window.__kookGoliveNative?window.__kookGoliveNative.publish(this):Promise.reject(Error("[IGoliveBackend] publishNative unsupported"))')
+  }
+  return out
+}
+
 const CDN_DUMP = process.env.KOOK_DUMP_CDN === '1'
 function dumpCdn(pathname, buf) {
   if (!CDN_DUMP) return
@@ -845,11 +863,16 @@ async function passThrough(req, ses) {
       if (/\.js$/i.test(u.pathname)) {
         try {
           const before = buf.toString('utf8')
-          const after = rewritePlatformText(before)
+          let after = rewritePlatformText(before)
           if (after !== before) {
             LOG('[i18n] 平台文案已改写', u.pathname.split('/').slice(-1)[0])
-            buf = Buffer.from(after, 'utf8')
           }
+          const patched = rewriteGoliveFallback(after)
+          if (patched !== after) {
+            LOG('[golive-patch] 已注入 Linux 屏幕分享 Web 后端适配', u.pathname.split('/').slice(-1)[0])
+            after = patched
+          }
+          if (after !== before) buf = Buffer.from(after, 'utf8')
         } catch {}
       }
       out.delete('content-encoding')
@@ -1305,14 +1328,16 @@ function portalTokenFile() {
 // 释放投屏会话：杀掉 portal 进程并删掉恢复令牌。
 // 用户要求「关闭分享即取消授权，下次投屏重新申请」，所以不再长期复用授权。
 function portalTeardown(reason) {
-  const had = !!portal.proc
-  try { if (portal.proc) portal.proc.kill('SIGTERM') } catch (e) {}
+  const old = portal.proc
   portal.proc = null
+  try { if (old) old.kill('SIGTERM') } catch (e) {}
   portal.ready = false
   portal.stage = ''
   portal.sources = []
+  portal.streams = []
   try { fs.rmSync(portalTokenFile(), { force: true }) } catch (e) {}
-  if (had) LOG('[portal] 已释放投屏授权（' + reason + '），下次投屏重新申请')
+  if (old) LOG('[portal] 已释放投屏授权（' + reason + '），下次投屏重新申请')
+  return !!old
 }
 
 function startPortalScreencast() {
@@ -1322,17 +1347,21 @@ function startPortalScreencast() {
     if (!portal.warned) { portal.warned = true; LOG('[portal] 跳过自建会话（缺依赖），走系统选择框') }
     return false
   }
-  // 每次都重新授权：结束旧会话、清掉恢复令牌，系统对话框会重新出现
-  if (portal.proc || fs.existsSync(portalTokenFile())) portalTeardown('重新申请')
+  // 对话框还在等用户选择 / 会话已在运行时，不要重复拉起（之前面板连点会杀掉正在等的授权弹窗）
+  if (portal.proc) return true
+  // 上次残留的 token/会话先清掉，让系统对话框重新出现
+  if (fs.existsSync(portalTokenFile())) portalTeardown('重新申请')
   const { spawn } = require('child_process')
   const script = path.join(SRC, 'media/portal-screencast.py')
   portal.hadToken = false
   try { portal.hadToken = fs.existsSync(portalTokenFile()) } catch {}
+  let proc = null
   try {
-    portal.proc = spawn('python3', [script, '--types=3'], {
+    proc = spawn('python3', [script, '--types=3'], {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: Object.assign({}, process.env, { KOOK_PORTAL_TOKEN: portalTokenFile() }),
     })
+    portal.proc = proc
   } catch (e) {
     LOG('[portal] 启动失败', e && e.message)
     return false
@@ -1340,7 +1369,8 @@ function startPortalScreencast() {
   LOG('[portal] 申请 screen-cast 授权', portal.hadToken ? '(复用已记住的授权)' : '(首次：对话框里窗口和显示器都能选，勾上「记住该选择」)')
   let buf = ''
   portal.stage = ''
-  portal.proc.stdout.on('data', (d) => {
+  proc.stdout.on('data', (d) => {
+    if (portal.proc !== proc) return
     buf += String(d)
     let idx
     while ((idx = buf.indexOf('\n')) >= 0) {
@@ -1370,17 +1400,19 @@ function startPortalScreencast() {
       for (const n of portal.windows) ensurePreview(n)
     }
   })
-  portal.proc.stderr.on('data', (d) => LOG('[portal]', String(d).trim().slice(0, 160)))
-  portal.proc.on('exit', (code) => {
+  proc.stderr.on('data', (d) => LOG('[portal]', String(d).trim().slice(0, 160)))
+  proc.on('exit', (code) => {
+    // 旧进程的 exit 不能把新会话状态清空
+    if (portal.proc !== proc) return
     const stage = portal.stage
     LOG('[portal] 会话退出 code=' + code, stage ? '（' + stage + '）' : '')
+    const oldNodes = [portal.screen, ...(portal.windows || [])].filter(Boolean)
     portal.proc = null
     portal.ready = false
     portal.node = null
     portal.screen = null
     portal.windows = []
-    liveStop('screen')
-    liveStop('window')
+    for (const n of oldNodes) liveStop(n)
     // 授权被系统撤销 / token 失效：清掉存档，下次打开面板重新弹一次
     if (code && portal.hadToken && !portal.retried) {
       portal.retried = true
@@ -1400,6 +1432,9 @@ const live = {
 }
 
 let windowSizes = {}
+let srcCache = null
+let srcCacheAt = 0
+const SRC_TTL = Number(process.env.KOOK_SRC_TTL) || 8000
 
 // 面板里选中的是屏幕还是窗口
 function kindOfSource(id) {
@@ -1413,13 +1448,27 @@ function kindOfSource(id) {
 function nodeForSource(id) {
   const kind = kindOfSource(id)
   if (kind !== 'window') return portal.screen || portal.windows[0] || null
-  const m = /^window:(\d+):/.exec(String(id || ''))
+  const s = String(id || '')
+  // KWin 原生窗口走单窗口采集，不依赖 portal 的整屏流裁剪
+  if (/^window:wl:/.test(s)) {
+    const m = /^window:wl:(.+):0$/.exec(s)
+    if (m) return 'kwin:' + m[1]
+  }
+  const want = (srcCache && srcCache.windows || []).find((x) => x.id === s || x.sourceId === s)
+  if (want && want.portal_node) return want.portal_node
+  if (want && want.rect) {
+    for (const node of portal.windows) {
+      const sz = portal.sizes[node]
+      if (sz && Math.abs(sz.w - want.rect.w) <= 8 && Math.abs(sz.h - want.rect.h) <= 8) return node
+    }
+  }
+  const m = /^window:(\d+):/.exec(s)
   if (m && portal.windows.length > 1) {
-    const want = windowSizes['w' + m[1]]
-    if (want) {
+    const wantSize = windowSizes['w' + m[1]]
+    if (wantSize) {
       for (const node of portal.windows) {
         const sz = portal.sizes[node]
-        if (sz && Math.abs(sz.w - want.w) <= 8 && Math.abs(sz.h - want.h) <= 8) return node
+        if (sz && Math.abs(sz.w - wantSize.w) <= 8 && Math.abs(sz.h - wantSize.h) <= 8) return node
       }
     }
   }
@@ -1459,24 +1508,34 @@ function pushLive(node, jpg) {
 
 function liveEnsure(node, fps, width, height) {
   if (!node) return false
-  if (!CAPS.gst) return false
+  const isKwin = /^kwin:/.test(String(node))
+  if (!isKwin && !CAPS.gst) return false
+  if (isKwin && !CAPS.pyDbus) return false
   const sig = [fps, width, height].join('|')
   if (live.proc[node] && live.sig[node] === sig) return true
   liveStop(node)
   const { spawn } = require('child_process')
   try {
-    live.proc[node] = spawn('gst-launch-1.0', [
-      '-q', 'pipewiresrc', 'path=' + node, '!', 'videoconvert', '!', 'videoscale',
-      '!', 'video/x-raw,width=' + width + ',height=' + height,
-      '!', 'videorate', '!', 'video/x-raw,framerate=' + fps + '/1',
-      '!', 'jpegenc', 'quality=70', '!', 'fdsink', 'fd=1',
-    ], { stdio: ['ignore', 'pipe', 'pipe'] })
+    if (isKwin) {
+      const uid = String(node).slice(5)
+      live.proc[node] = spawn('python3', [
+        path.join(SRC, 'media/kwin-windows.py'), 'stream', uid,
+        String(fps), String(width), String(height),
+      ], { stdio: ['ignore', 'pipe', 'pipe'] })
+    } else {
+      live.proc[node] = spawn('gst-launch-1.0', [
+        '-q', 'pipewiresrc', 'path=' + node, '!', 'videoconvert', '!', 'videoscale', 'add-borders=true',
+        '!', 'video/x-raw,width=' + width + ',height=' + height,
+        '!', 'videorate', '!', 'video/x-raw,framerate=' + fps + '/1',
+        '!', 'jpegenc', 'quality=70', '!', 'fdsink', 'fd=1',
+      ], { stdio: ['ignore', 'pipe', 'pipe'] })
+    }
   } catch (e) {
     LOG('[frames] 启动失败', e && e.message)
     return false
   }
   live.sig[node] = sig
-  LOG('[frames] node' + node + ' 开流', width + 'x' + height, fps + 'fps')
+  LOG('[frames] ' + (isKwin ? '窗口流 ' : 'node') + node + ' 开流', width + 'x' + height, fps + 'fps')
   const p = live.proc[node]
   let buf = Buffer.alloc(0)
   let sent = 0
@@ -1506,6 +1565,26 @@ function liveEnsure(node, fps, width, height) {
         errBuf ? '错误: ' + errBuf.replace(/\s+/g, ' ').slice(0, 200) : '')
       live.proc[node] = null
       live.sig[node] = ''
+      try { delete live.last[node] } catch {}
+      const isPortalNode = !isKwin && [portal.screen, ...(portal.windows || [])].map(String).includes(String(node))
+      const portalBroken = /target not found|set output format|无效的参数|断开的管道/i.test(errBuf)
+      if (isPortalNode && portalBroken) {
+        LOG('[frames] portal 采集流已失效，释放旧会话')
+        portal.ready = false
+        portal.screen = null
+        portal.windows = []
+        portal.node = null
+        portal.sizes = {}
+        srcCache = null
+        try { portalTeardown('采集流失效') } catch {}
+        // 不要在这里自动重新申请授权：那会在停止分享/关闭被分享程序时弹一次系统对话框。
+        // 下次用户打开分享面板时 GOLIVE_CAPTURE_SOURCES 会按需重新申请。
+      }
+      const shareLost = String(live.shareNode) === String(node) && (isKwin ? code !== 0 : portalBroken)
+      if (shareLost) {
+        LOG('[frames] 正在分享的采集源已消失，通知渲染层结束分享', node)
+        notifyRenderer('PORTAL_CAPTURE_LOST', { node: String(node) })
+      }
     }
   })
   return true
@@ -1514,6 +1593,7 @@ function liveEnsure(node, fps, width, height) {
 // 面板里的低码率预览
 function ensurePreview(node) {
   if (!node) return
+  if (/^kwin:/.test(String(node))) return
   if (String(live.shareNode) === String(node)) return
   liveEnsure(node, 4, 640, 360)
 }
@@ -1580,10 +1660,18 @@ function liveMjpegResponse(pathname) {
 
 // ── 分享流：面板点「下一步」后由渲染层拉起 ──
 function startFrameStream(opts) {
-  const node = nodeForSource(pendingCaptureSourceId)
+  let node = nodeForSource(pendingCaptureSourceId)
   const fps = Math.max(6, Math.min(15, Number(opts && opts.fps) || 10))
   const w = Number(opts && opts.width) || 1280
   const h = Number(opts && opts.height) || 720
+  // KWin 原生窗口：直接把该窗口喂给分享流，不需要整屏裁剪（也不会把遮挡物带进去）
+  if (/^kwin:/.test(String(node || ''))) {
+    live.shareNode = node
+    liveEnsure(node, fps, w, h)
+    LOG('[frames] 分享开始 ' + node, '选择=' + (pendingCaptureSourceId || '(默认)'))
+    return !!live.proc[live.shareNode]
+  }
+  if (!node && portal.windows[0]) node = portal.windows[0]
   live.shareNode = node
   liveEnsure(node, fps, w, h)
   if (!live.proc[node]) {
@@ -1600,9 +1688,12 @@ function stopFrameStream() {
   const node = live.shareNode
   if (!node) return
   live.shareNode = null
-  // 分享结束降到预览码率，面板里的缩略图继续动
-  if (live.clients.size) ensurePreview(node)
-  else liveStop(node)
+  // 分享结束后停止所有采集流；portal 会话即将释放，预览流也无法继续存活，
+  // 不要在这里降级重启预览流（否则会立刻报错并触发无谓的重新授权弹窗）。
+  liveStop(node)
+  for (const k of Object.keys(live.proc)) {
+    if (live.proc[k] && !/^kwin:/.test(String(k))) liveStop(k)
+  }
   // 用户要求：停止分享就取消投屏授权，下次投屏重新申请
   try { portalTeardown('分享结束') } catch (e) {}
   LOG('[frames] 分享结束 node' + node)
@@ -1799,7 +1890,65 @@ function installGoliveCapture() {
 
   // 自己枚举屏幕与窗口：完全不碰 portal，所以列源时系统不弹框。
   const { screen: elecScreen } = require('electron')
-  const { execFileSync } = require('child_process')
+  const { execFile, execFileSync } = require('child_process')
+  const execFileAsync = (cmd, args, opts) => new Promise((resolve) => {
+    try {
+      execFile(cmd, args, opts, (err, stdout) => resolve(err ? '' : String(stdout || '')))
+    } catch {
+      resolve('')
+    }
+  })
+  const kwinScript = path.join(SRC, 'media/kwin-windows.py')
+  const kwinFrameCache = {}
+  // 网页面板会把窗口项 id 重新规范成 "<pid>-<sourceId>"（要求 sourceId 能 parseInt）。
+  // KWin 窗口的 uuid 不是数字，所以给每个窗口派生一个数字 sourceId，并把面板 id 映射回真实源 id。
+  const kwinPanelMap = new Map()
+  // KDE Plasma (KWin) Wayland：通过 KWin 自己的 D-Bus 接口枚举原生窗口（xprop 只能看到 XWayland）
+  const listKwinWindows = async () => {
+    if (!CAPS.pyDbus) return []
+    try { if (!fs.existsSync(kwinScript)) return [] } catch { return [] }
+    const out = await execFileAsync('python3', [kwinScript, 'list', '--thumbs'], {
+      encoding: 'utf8', timeout: 8000, maxBuffer: 64 * 1024 * 1024,
+    })
+    if (!out) return []
+    let arr = null
+    try { arr = JSON.parse(out) } catch { return [] }
+    if (!Array.isArray(arr)) return []
+    const rows = []
+    kwinPanelMap.clear()
+    for (const g of arr) {
+      const caption = String(g.caption || '').trim()
+      const uuid = String(g.uuid || '')
+      if (!caption || !uuid) continue
+      if (/^(KOOK|kook)(\b|$)/.test(caption)) continue
+      if (/kook-linux/i.test(String(g.resourceClass || ''))) continue
+      const id = 'window:wl:' + uuid + ':0'
+      const w = Number(g.w) || 0
+      const h = Number(g.h) || 0
+      if (w < 16 || h < 16) continue
+      const pid = Number(g.pid) || 0
+      const hex = uuid.replace(/-/g, '').slice(0, 8)
+      let numId = parseInt(hex, 16)
+      if (!Number.isFinite(numId) || numId <= 0) numId = 1
+      const panelKey = String(pid) + '-' + String(numId)
+      kwinPanelMap.set(panelKey, id)
+      rows.push({
+        id,
+        sourceId: String(numId),
+        source_id: String(numId),
+        name: caption,
+        title: caption,
+        source_title: caption,
+        thumbnail: String(g.thumbnail || ''),
+        window_id: uuid,
+        pid,
+        type: 'window',
+        kwin_uuid: uuid,
+        rect: { x: Number(g.x) || 0, y: Number(g.y) || 0, w, h },
+      })
+    }
+    return rows
+  }
 
   const listScreensNative = () => {
     let displays = []
@@ -1867,7 +2016,11 @@ function installGoliveCapture() {
 
   const list = async (types) => {
     if (types.includes('screen') && types.length === 1) return listScreensNative()
-    if (types.includes('window') && types.length === 1) return listWindowsNative()
+    if (types.includes('window') && types.length === 1) {
+      const kwin = await listKwinWindows()
+      if (kwin.length) return kwin
+      return listWindowsNative()
+    }
     const { desktopCapturer } = require('electron')
     const sources = await desktopCapturer.getSources({
       types,
@@ -1910,10 +2063,6 @@ function installGoliveCapture() {
     return geomCache
   }
 
-  let srcCache = null
-  let srcCacheAt = 0
-  const SRC_TTL = Number(process.env.KOOK_SRC_TTL) || 8000
-
   // 缩略图直接给本地 MJPEG 地址：<img> 自己逐帧刷新，面板里就是实时画面，
   // 不需要去猜面板的 DOM 结构，也不用渲染层反复取图。
   // 用相对地址：页面在 https://www.kookapp.cn 下（同源拦截），本地态是 127.0.0.1，两边都通
@@ -1926,7 +2075,7 @@ function installGoliveCapture() {
     if (!force && srcCache && Date.now() - srcCacheAt < SRC_TTL) return srcCache
     const [screens, windows] = await Promise.all([list(['screen']), list(['window'])])
 
-    const geom = listWindowGeom()
+    const geom = windows.some((w) => !w.rect) ? listWindowGeom() : []
     windowSizes = {}
     for (const g of geom) windowSizes['w' + g.id] = { w: g.w, h: g.h }
 
@@ -1935,18 +2084,21 @@ function installGoliveCapture() {
     const claimed = new Set()
     const freeWindows = portal.windows.slice()
     for (const w of windows) {
-      const g = geom.find((x) => x.id === Number(w.window_id))
-      w.rect = g ? { x: g.x, y: g.y, w: g.w, h: g.h } : null
+      if (!w.rect) {
+        const g = geom.find((x) => x.id === Number(w.window_id))
+        w.rect = g ? { x: g.x, y: g.y, w: g.w, h: g.h } : null
+      }
       let node = null
-      if (g) {
+      if (w.rect) {
         node = freeWindows.find((n) => {
           const sz = portal.sizes[n]
-          return sz && Math.abs(sz.w - g.w) <= 8 && Math.abs(sz.h - g.h) <= 8
+          return sz && Math.abs(sz.w - w.rect.w) <= 8 && Math.abs(sz.h - w.rect.h) <= 8
         }) || null
       }
       if (!node) node = freeWindows.find((n) => !claimed.has(n)) || null
       if (node) claimed.add(node)
-      w.thumbnail = liveUrl(node)
+      // KWin 原生窗口已经带单窗口缩略图；xprop 窗口沿用 portal 实时预览
+      if (!w.thumbnail) w.thumbnail = node ? liveUrl(node) : ''
       w.portal_node = node
     }
 
@@ -1959,13 +2111,33 @@ function installGoliveCapture() {
 
   // 逐帧预览：拿到当前最新一帧，面板轮询时也能看到动
   handle('GOLIVE_VIDEO_FRAME', async () => {
-    const jpg = live.last[portal.screen] || live.last[portal.windows[0]] || Object.values(live.last)[0]
+    const key = nodeForSource(pendingCaptureSourceId)
+    if (/^kwin:/.test(String(key || ''))) {
+      if (live.last[key]) return 'data:image/jpeg;base64,' + live.last[key].toString('base64')
+      const uid = String(key).slice(5)
+      const now = Date.now()
+      const cached = kwinFrameCache[uid]
+      if (cached && now - cached.at < 400) return cached.data
+      try {
+        const out = String(execFileSync('python3', [kwinScript, 'dataurl', uid, '640', '360'], {
+          encoding: 'utf8', timeout: 3000, maxBuffer: 8 * 1024 * 1024,
+        }) || '').trim()
+        if (out.startsWith('data:image/')) {
+          kwinFrameCache[uid] = { at: now, data: out }
+          return out
+        }
+      } catch {}
+      return ''
+    }
+    const jpg = live.last[portal.screen] || live.last[portal.windows[0]] || live.last[key] || Object.values(live.last)[0]
     return jpg ? 'data:image/jpeg;base64,' + jpg.toString('base64') : ''
   })
 
   // 用户在面板里选定的源 → 交给 getDisplayMedia 处理器
   handle('GOLIVE_SET_PENDING_SOURCE', (o) => {
-    pendingCaptureSourceId = (o && (o.id || o.sourceId)) || null
+    let id = (o && (o.id || o.sourceId)) || null
+    if (id && kwinPanelMap.has(String(id))) id = kwinPanelMap.get(String(id))
+    pendingCaptureSourceId = id
     pendingCaptureName = (o && (o.name || o.title)) || null
     LOG('[golive] 选定源', pendingCaptureSourceId, pendingCaptureName || '')
     return true
@@ -1977,16 +2149,58 @@ function installGoliveCapture() {
     try {
       const id = pendingCaptureSourceId
       if (!id || !/^window:/.test(String(id))) return null
-      const w = (srcCache && srcCache.windows || []).find((x) => x.id === id)
+      // KWin 原生窗口由 kwin-windows.py 直接采集该窗口，不再从整屏画面裁剪
+      if (/^window:wl:/.test(String(id))) return null
+      const w = (srcCache && srcCache.windows || []).find((x) => x.id === id || x.sourceId === id)
       if (!w || !w.rect) return null
-      const d = elecScreen.getPrimaryDisplay()
-      return { rect: w.rect, screen: { w: d.size.width, h: d.size.height } }
+      let d = null
+      try {
+        if (elecScreen.getDisplayMatching) {
+          d = elecScreen.getDisplayMatching({ x: w.rect.x, y: w.rect.y, width: w.rect.w, height: w.rect.h })
+        }
+      } catch {}
+      if (!d) d = elecScreen.getPrimaryDisplay()
+      const b = (d && d.bounds) || { x: 0, y: 0, width: d.size.width, height: d.size.height }
+      return { rect: w.rect, screen: { x: b.x, y: b.y, w: b.width, h: b.height } }
     } catch {
       return null
     }
   })
-  handle('PORTAL_CAPTURE_START', (o) => startFrameStream(o))
+  const waitPortalReady = (timeoutMs) => new Promise((resolve) => {
+    const t0 = Date.now()
+    let sawProc = !!portal.proc
+    const timer = setInterval(() => {
+      if (portal.proc) sawProc = true
+      if (portal.ready) {
+        clearInterval(timer)
+        resolve(true)
+        return
+      }
+      if (sawProc && !portal.proc && Date.now() - t0 > 300) {
+        clearInterval(timer)
+        resolve(false)
+        return
+      }
+      if (Date.now() - t0 > timeoutMs) {
+        clearInterval(timer)
+        resolve(false)
+      }
+    }, 100)
+  })
+  handle('PORTAL_CAPTURE_START', async (o) => {
+    const key = nodeForSource(pendingCaptureSourceId)
+    if (/^kwin:/.test(String(key || ''))) return startFrameStream(o)
+    if (!portal.ready) {
+      if (!portal.proc) startPortalScreencast()
+      const ok = await waitPortalReady(120000)
+      if (!ok) return false
+    }
+    return startFrameStream(o)
+  })
   handle('PORTAL_CAPTURE_STOP', () => { stopFrameStream(); return true })
+
+  try { ipcMain.removeAllListeners('KOOK_SHIM_LOG') } catch {}
+  ipcMain.on('KOOK_SHIM_LOG', (_e, msg) => LOG('[shim-golive]', String(msg || '').slice(0, 600)))
 
   LOG('屏幕分享取源通道已接管')
 }

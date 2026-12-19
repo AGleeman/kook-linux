@@ -2,6 +2,112 @@
 const Module = require('module')
 const path = require('path')
 
+// 诊断日志走主进程落盘（页面加载后 console.log 可能被 client 自己接管）
+const __shimIpc = (() => { try { return require('electron').ipcRenderer } catch { return null } })()
+const shimLog = (...a) => {
+  try {
+    const msg = a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ')
+    if (__shimIpc) __shimIpc.send('KOOK_SHIM_LOG', msg)
+  } catch {}
+}
+
+// 远端 webapp 的 GoliveService（PC 原生推流路径）在 Linux 会回退到 Web SDK backend；
+// 但面板选完源后传下来的是 captureParams(sourceId)，Web backend 的 startNativeCapture /
+// publishNative 原本是抛 unsupported 的空实现 → 点「开始分享」没有任何反应。
+// 主进程会把远端 JS 里这两个占位方法改写为调用 window.__kookGoliveNative，这里提供实现：
+//   1. 把选中的 sourceId 设为待采集源（走本移植层的 portal/KWin 采集管线和 getDisplayMedia 覆盖）
+//   2. Agora 等 Web 后端：先拿流，join 完成后由 publishNative 调 backend.publish(stream) 推出去
+//   3. Volc Web 后端：采集在 startWebScreenCaptureAndPublish 内部完成，直接让它自己调 getDisplayMedia
+;(function installGoliveNativeFallback() {
+  try {
+    const ipc = require('electron').ipcRenderer
+    const streams = new WeakMap()
+    const activeBackends = new Set()
+    let activeStream = null
+    const hookBackend = (backend) => {
+      if (!backend || backend.__kookStopHooked) return
+      backend.__kookStopHooked = true
+      activeBackends.add(backend)
+      for (const name of ['unpublish', 'leave']) {
+        const orig = backend[name]
+        if (typeof orig !== 'function') continue
+        try {
+          backend[name] = function (...args) {
+            try {
+              activeBackends.delete(backend)
+              const stream = streams.get(backend)
+              if (stream) {
+                streams.delete(backend)
+                try { stream.getTracks().forEach((t) => t.stop()) } catch {}
+              }
+              try { ipc.invoke('PORTAL_CAPTURE_STOP') } catch {}
+              shimLog('capture stopped via backend.' + name)
+            } catch {}
+            return orig.apply(this, args)
+          }
+        } catch {}
+      }
+    }
+    // 主进程检测到正在分享的源消失（被分享的程序退出 / KDE 结束了窗口流）时触发：
+    // 立即结束本地采集流并让 GoliveService 走正常的 backend-disconnected 收尾，界面马上回到可再次分享状态。
+    ipc.on('PORTAL_CAPTURE_LOST', () => {
+      shimLog('PORTAL_CAPTURE_LOST')
+      try {
+        if (activeStream) {
+          activeStream.getTracks().forEach((t) => {
+            try { t.stop() } catch {}
+            try { t.dispatchEvent(new Event('ended')) } catch {}
+          })
+          activeStream = null
+        }
+      } catch {}
+      const list = Array.from(activeBackends)
+      activeBackends.clear()
+      for (const b of list) {
+        try { if (b.emitter && typeof b.emitter.disconnect === 'function') b.emitter.disconnect() } catch {}
+      }
+      try { ipc.invoke('PORTAL_CAPTURE_STOP') } catch {}
+    })
+    window.__kookSetActiveStream = (stream) => { activeStream = stream || null }
+    window.__kookGoliveNative = {
+      async start(backend, params) {
+        hookBackend(backend)
+        const p = params || {}
+        const id = p.sourceId || p.source_id || p.id || ''
+        if (id) {
+          try { await ipc.invoke('GOLIVE_SET_PENDING_SOURCE', { id, name: p.name || p.sourceName || '' }) } catch {}
+        }
+        const isVolc = !!(backend && typeof backend.usesWebSelfCapture === 'function' && backend.usesWebSelfCapture())
+        shimLog('native.start source=' + id + ' volc=' + isVolc)
+        if (isVolc) return
+        const w = Number(p.width) || 1280
+        const h = Number(p.height) || 720
+        const fps = Number(p.frameRate) || Number(p.frame_rate) || 10
+        const stream = await navigator.mediaDevices.getDisplayMedia({
+          video: { width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: fps } },
+          audio: false,
+        })
+        streams.set(backend, stream)
+        return stream
+      },
+      async publish(backend) {
+        hookBackend(backend)
+        const stream = streams.get(backend)
+        if (stream) {
+          streams.delete(backend)
+          shimLog('native.publish stream tracks=' + stream.getTracks().length)
+          if (backend && typeof backend.publish === 'function') return backend.publish(stream)
+        }
+        shimLog('native.publish via startWebScreenCaptureAndPublish')
+        if (backend && typeof backend.startWebScreenCaptureAndPublish === 'function') {
+          return backend.startWebScreenCaptureAndPublish()
+        }
+      },
+    }
+    shimLog('golive native fallback hook ready')
+  } catch (e) {}
+})()
+
 const REPORT = []
 function makeStub(name) {
   if (!makeStub.cache) makeStub.cache = new Map()
@@ -993,6 +1099,7 @@ setTimeout(() => {
         const FPS = 10
         const nativeGetDisplayMedia = md.getDisplayMedia && md.getDisplayMedia.bind(md)
         md.getDisplayMedia = async function (constraints) {
+          shimLog('getDisplayMedia called')
           try {
             const c = constraints || {}
             const v = c.video
@@ -1011,12 +1118,13 @@ setTimeout(() => {
           try {
             const geo = await ipc.invoke('GOLIVE_PENDING_RECT')
             if (geo && geo.rect && geo.screen && geo.screen.w) {
-              crop = {
-                x: (geo.rect.x / geo.screen.w) * W,
-                y: (geo.rect.y / geo.screen.h) * H,
-                w: (geo.rect.w / geo.screen.w) * W,
-                h: (geo.rect.h / geo.screen.h) * H,
-              }
+              const ox = geo.screen.x || 0
+              const oy = geo.screen.y || 0
+              const cx = Math.max(0, Math.min(W, ((geo.rect.x - ox) / geo.screen.w) * W))
+              const cy = Math.max(0, Math.min(H, ((geo.rect.y - oy) / geo.screen.h) * H))
+              const cw = Math.max(1, Math.min(W - cx, (geo.rect.w / geo.screen.w) * W))
+              const ch = Math.max(1, Math.min(H - cy, (geo.rect.h / geo.screen.h) * H))
+              crop = { x: cx, y: cy, w: cw, h: ch }
               window.__kookLastCrop = crop
               console.log('[shim] 程序分享按窗口裁剪', JSON.stringify(crop))
             }
@@ -1025,18 +1133,24 @@ setTimeout(() => {
             if (!alive || !buf) return
             createImageBitmap(new Blob([buf], { type: 'image/jpeg' }))
               .then((bmp) => {
+                ctx.fillStyle = '#000'
+                ctx.fillRect(0, 0, W, H)
                 if (!crop) return ctx.drawImage(bmp, 0, 0, W, H)
-                // 按比例换算到实际帧尺寸，再放大铺满画布
-                const sx = (crop.x / W) * bmp.width
-                const sy = (crop.y / H) * bmp.height
-                const sw = Math.max(1, (crop.w / W) * bmp.width)
-                const sh = Math.max(1, (crop.h / H) * bmp.height)
-                ctx.drawImage(bmp, sx, sy, sw, sh, 0, 0, W, H)
+                // crop 是整屏画面坐标系里的归一化区域：换算到实际帧尺寸，保持比例居中显示
+                const sx = Math.max(0, Math.min(bmp.width - 1, (crop.x / W) * bmp.width))
+                const sy = Math.max(0, Math.min(bmp.height - 1, (crop.y / H) * bmp.height))
+                const sw = Math.max(1, Math.min(bmp.width - sx, (crop.w / W) * bmp.width))
+                const sh = Math.max(1, Math.min(bmp.height - sy, (crop.h / H) * bmp.height))
+                const scale = Math.min(W / sw, H / sh)
+                const dw = sw * scale
+                const dh = sh * scale
+                ctx.drawImage(bmp, sx, sy, sw, sh, (W - dw) / 2, (H - dh) / 2, dw, dh)
               })
               .catch(() => {})
           }
           ipc.on('PORTAL_FRAME', onFrame)
           const started = await ipc.invoke('PORTAL_CAPTURE_START', { fps: FPS, width: W, height: H })
+          shimLog('getDisplayMedia PORTAL_CAPTURE_START started=' + started)
           console.log('[shim] getDisplayMedia -> PieWire 自采集, started=', started)
           if (!started && nativeGetDisplayMedia) {
             // 本机缺 gstreamer / portal 依赖：退回浏览器原生采集（会弹一次系统选择框，但功能可用）
@@ -1045,9 +1159,11 @@ setTimeout(() => {
             return nativeGetDisplayMedia(constraints)
           }
           const stream = canvas.captureStream(FPS)
+          try { if (window.__kookSetActiveStream) window.__kookSetActiveStream(stream) } catch {}
           const stop = () => {
             if (!alive) return
             alive = false
+            try { if (window.__kookSetActiveStream) window.__kookSetActiveStream(null) } catch {}
             try { ipc.removeListener('PORTAL_FRAME', onFrame) } catch {}
             ipc.invoke('PORTAL_CAPTURE_STOP').catch(() => {})
             console.log('[shim] 分享流已停止')
